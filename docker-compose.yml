@@ -1,0 +1,221 @@
+# =============================================================================
+# docker-compose.yml
+# Projet : Entrepôt Résilient (HDFS & Apache Spark) — TP 3
+# Description : Orchestration d'un cluster Big Data distribué composé de :
+#               - 1 NameNode HDFS (gestion des métadonnées)
+#               - 3 DataNodes HDFS (stockage des blocs, réplication facteur 3)
+#               - 1 Spark Master (coordinateur de cluster)
+#               - 2 Spark Workers (exécuteurs de calculs distribués)
+# Réseau : Toutes les communications transitent par le réseau bridge "reseau_big_data"
+# =============================================================================
+
+services:
+
+  # ---------------------------------------------------------------------------
+  # NAMENODE : Gestionnaire des métadonnées HDFS
+  # Rôle : Maintient le registre de l'arborescence de fichiers et la localisation
+  #        de chaque bloc sur les DataNodes. Point d'entrée unique du cluster HDFS.
+  # ---------------------------------------------------------------------------
+  namenode:
+    image: bde2020/hadoop-namenode:2.0.0-hadoop3.2.1-java8
+    container_name: namenode
+    hostname: namenode
+    restart: unless-stopped
+    ports:
+      - "9870:9870"   # Interface Web HDFS (http://localhost:9870)
+      - "9000:9000"   # Port IPC HDFS (protocole hdfs://namenode:9000)
+    environment:
+      # Identifiant du cluster Hadoop
+      - CLUSTER_NAME=cluster_ecommerce
+      # Adresse par défaut du système de fichiers distribué
+      - CORE_CONF_fs_defaultFS=hdfs://namenode:9000
+      # Facteur de réplication fixé à 3 : chaque bloc est dupliqué sur 3 DataNodes
+      - HDFS_CONF_dfs_replication=3
+      # Désactivation de la vérification d'hôte pour environnement Docker local
+      - HDFS_CONF_dfs_namenode_datanode_registration_ip___hostname___check=false
+      # Taille des blocs HDFS : 128 Mo (valeur par défaut optimale)
+      - HDFS_CONF_dfs_blocksize=134217728
+    volumes:
+      # Volume persistant pour les métadonnées du NameNode (fsimage, edit logs)
+      - volume_namenode:/hadoop/dfs/name
+    networks:
+      - reseau_big_data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9870"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  # ---------------------------------------------------------------------------
+  # DATANODE 1 : Nœud de stockage de données n°1
+  # Rôle : Stocke les blocs de données et envoie des battements de cœur
+  #        (heartbeat) au NameNode toutes les 3 secondes pour signaler sa santé.
+  # ---------------------------------------------------------------------------
+  datanode1:
+    image: bde2020/hadoop-datanode:2.0.0-hadoop3.2.1-java8
+    container_name: datanode1
+    hostname: datanode1
+    restart: unless-stopped
+    depends_on:
+      - namenode
+    environment:
+      # Vérification de disponibilité du NameNode avant démarrage
+      - SERVICE_PRECONDITION=namenode:9870
+      # Référence vers le NameNode pour rejoindre le cluster
+      - CORE_CONF_fs_defaultFS=hdfs://namenode:9000
+      # Facteur de réplication cohérent avec le NameNode
+      - HDFS_CONF_dfs_replication=3
+      - HDFS_CONF_dfs_namenode_datanode_registration_ip___hostname___check=false
+    volumes:
+      # Volume persistant dédié au DataNode 1 (isolation complète des données)
+      - volume_datanode1:/hadoop/dfs/data
+    networks:
+      - reseau_big_data
+
+  # ---------------------------------------------------------------------------
+  # DATANODE 2 : Nœud de stockage de données n°2
+  # Rôle : Stocke les réplicats secondaires des blocs. En cas de panne du
+  #        DataNode 1, les données restent accessibles via ce nœud.
+  # ---------------------------------------------------------------------------
+  datanode2:
+    image: bde2020/hadoop-datanode:2.0.0-hadoop3.2.1-java8
+    container_name: datanode2
+    hostname: datanode2
+    restart: unless-stopped
+    depends_on:
+      - namenode
+    environment:
+      - SERVICE_PRECONDITION=namenode:9870
+      - CORE_CONF_fs_defaultFS=hdfs://namenode:9000
+      - HDFS_CONF_dfs_replication=3
+      - HDFS_CONF_dfs_namenode_datanode_registration_ip___hostname___check=false
+    volumes:
+      # Volume persistant dédié au DataNode 2
+      - volume_datanode2:/hadoop/dfs/data
+    networks:
+      - reseau_big_data
+
+  # ---------------------------------------------------------------------------
+  # DATANODE 3 : Nœud de stockage de données n°3
+  # Rôle : Stocke les réplicats tertiaires. Ce nœud sera intentionnellement
+  #        arrêté lors du test de résilience pour valider la tolérance aux pannes.
+  # ---------------------------------------------------------------------------
+  datanode3:
+    image: bde2020/hadoop-datanode:2.0.0-hadoop3.2.1-java8
+    container_name: datanode3
+    hostname: datanode3
+    restart: unless-stopped
+    depends_on:
+      - namenode
+    environment:
+      - SERVICE_PRECONDITION=namenode:9870
+      - CORE_CONF_fs_defaultFS=hdfs://namenode:9000
+      - HDFS_CONF_dfs_replication=3
+      - HDFS_CONF_dfs_namenode_datanode_registration_ip___hostname___check=false
+    volumes:
+      # Volume persistant dédié au DataNode 3 (cible du test de panne)
+      - volume_datanode3:/hadoop/dfs/data
+    networks:
+      - reseau_big_data
+
+  # ---------------------------------------------------------------------------
+  # SPARK MASTER : Coordinateur du cluster Spark en mode Standalone
+  # Rôle : Reçoit les soumissions de jobs, alloue les ressources aux Workers,
+  #        et surveille l'état de l'ensemble du cluster Spark.
+  # ---------------------------------------------------------------------------
+  spark-master:
+    image: bde2020/spark-master:3.0.0-hadoop3.2
+    container_name: spark-master
+    hostname: spark-master
+    restart: unless-stopped
+    depends_on:
+      - namenode
+    ports:
+      - "8080:8080"   # Interface Web Spark (http://localhost:8080)
+      - "7077:7077"   # Port de liaison Master (spark://spark-master:7077)
+    environment:
+      # Connexion du Master au système de fichiers HDFS
+      - CORE_CONF_fs_defaultFS=hdfs://namenode:9000
+      # Hôte d'écoute du Master Spark
+      - SPARK_MASTER_HOST=spark-master
+    networks:
+      - reseau_big_data
+
+  # ---------------------------------------------------------------------------
+  # SPARK WORKER 1 : Exécuteur de calculs distribués n°1
+  # Rôle : Reçoit les tâches (Tasks) du Master, les exécute en mémoire/disque
+  #        et renvoie les résultats. Dispose d'une allocation de ressources dédiée.
+  # ---------------------------------------------------------------------------
+  spark-worker1:
+    image: bde2020/spark-worker:3.0.0-hadoop3.2
+    container_name: spark-worker1
+    hostname: spark-worker1
+    restart: unless-stopped
+    depends_on:
+      - spark-master
+    ports:
+      - "8081:8081"   # Interface Web du Worker 1
+    environment:
+      # Adresse du Master Spark pour enregistrement automatique du Worker
+      - SPARK_MASTER=spark://spark-master:7077
+      # Connexion du Worker au système de fichiers HDFS
+      - CORE_CONF_fs_defaultFS=hdfs://namenode:9000
+      # Mémoire allouée au Worker 1 : 2 Go pour les calculs Spark en mémoire
+      - SPARK_WORKER_MEMORY=2g
+      # Nombre de cœurs CPU alloués au Worker 1
+      - SPARK_WORKER_CORES=2
+    networks:
+      - reseau_big_data
+
+  # ---------------------------------------------------------------------------
+  # SPARK WORKER 2 : Exécuteur de calculs distribués n°2
+  # Rôle : Second nœud d'exécution pour la parallélisation des traitements.
+  #        La présence de 2 Workers permet la répartition des partitions DataFrame.
+  # ---------------------------------------------------------------------------
+  spark-worker2:
+    image: bde2020/spark-worker:3.0.0-hadoop3.2
+    container_name: spark-worker2
+    hostname: spark-worker2
+    restart: unless-stopped
+    depends_on:
+      - spark-master
+    ports:
+      - "8082:8082"   # Interface Web du Worker 2
+    environment:
+      - SPARK_MASTER=spark://spark-master:7077
+      - CORE_CONF_fs_defaultFS=hdfs://namenode:9000
+      # Mémoire allouée au Worker 2 : 2 Go
+      - SPARK_WORKER_MEMORY=2g
+      # Nombre de cœurs CPU alloués au Worker 2
+      - SPARK_WORKER_CORES=2
+    networks:
+      - reseau_big_data
+
+# =============================================================================
+# VOLUMES NOMMÉS : Persistance des données entre redémarrages des conteneurs.
+# Chaque DataNode possède son propre volume isolé pour garantir l'indépendance
+# des blocs répliqués. Le NameNode conserve ses métadonnées séparément.
+# =============================================================================
+volumes:
+  volume_namenode:
+    name: hdfs_volume_namenode
+    driver: local
+  volume_datanode1:
+    name: hdfs_volume_datanode1
+    driver: local
+  volume_datanode2:
+    name: hdfs_volume_datanode2
+    driver: local
+  volume_datanode3:
+    name: hdfs_volume_datanode3
+    driver: local
+
+# =============================================================================
+# RÉSEAU : Réseau bridge isolé pour toutes les communications inter-conteneurs.
+# L'isolement réseau garantit qu'aucun service externe ne peut interférer
+# avec les échanges internes HDFS et Spark.
+# =============================================================================
+networks:
+  reseau_big_data:
+    name: reseau_big_data
+    driver: bridge
